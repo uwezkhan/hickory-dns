@@ -243,8 +243,9 @@ impl Display for Label {
         if self.as_bytes().starts_with(IDNA_PREFIX) {
             // this should never be outside the ascii codes...
             let label = String::from_utf8_lossy(self.borrow());
+            // STD3 keeps this branch from emitting the ASCII that `write_ascii()` escapes.
             let (label, e) =
-                Uts46::new().to_unicode(label.as_bytes(), AsciiDenyList::EMPTY, Hyphens::Allow);
+                Uts46::new().to_unicode(label.as_bytes(), AsciiDenyList::STD3, Hyphens::Allow);
 
             if e.is_ok() {
                 return f.write_str(&label);
@@ -591,5 +592,24 @@ mod tests {
             "ben\\.fry"
         );
         assert_eq!(Label::from_raw_bytes(&[0o200]).unwrap().to_ascii(), "\\200");
+    }
+
+    #[test]
+    fn test_punycode_escape() {
+        // Decoding this label as punycode yields "a\r\nb\u{e9}".
+        assert_eq!(
+            Label::from_raw_bytes(b"xn--a\r\nb-epa")
+                .unwrap()
+                .to_string(),
+            "xn--a\\015\\012b-epa"
+        );
+        assert_eq!(
+            Label::from_raw_bytes(b"xn--a b-dma").unwrap().to_string(),
+            "xn--a\\040b-dma"
+        );
+        assert_eq!(
+            Label::from_raw_bytes(b"xn--9ca").unwrap().to_string(),
+            "\u{e9}"
+        );
     }
 }
