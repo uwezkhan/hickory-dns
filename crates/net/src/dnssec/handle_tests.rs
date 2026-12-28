@@ -225,6 +225,99 @@ async fn cname_loop_error() {
     assert!(error.to_string().contains("loop"), "{error}");
 }
 
+/// A CNAME record asserts nothing about its target, so a NODATA response for the target of a
+/// signed CNAME still needs a denial proof for the name the chain ends at.
+#[tokio::test]
+async fn bogus_nodata_at_cname_target() {
+    subscribe();
+
+    let mut builder = MockHandleBuilder::new(Parent::Insecure);
+    let alias = Name::from_ascii("_25._tcp.mx.").unwrap();
+    let target = Name::from_ascii("tlsa.").unwrap();
+    let authorities = sign([unsigned_soa(&Name::root())], &builder.root);
+    builder.respond(
+        &alias,
+        RecordType::TLSA,
+        sign(
+            [Record::from_rdata(
+                alias.clone(),
+                TTL,
+                RData::CNAME(CNAME(target.clone())),
+            )],
+            &builder.root,
+        ),
+        authorities,
+    );
+    builder.respond(&target, RecordType::NS, [], []);
+    let (handle, _) = builder.build();
+
+    let err = handle
+        .lookup(
+            Query::new(alias, RecordType::TLSA),
+            DnsRequestOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert_matches!(
+        err,
+        NetError::Dns(DnsError::Nsec {
+            proof: Proof::Bogus,
+            ..
+        })
+    );
+}
+
+/// The same response, with an NSEC record denying the queried type at the end of the CNAME
+/// chain, is authenticated.
+#[tokio::test]
+async fn secure_nodata_at_cname_target() {
+    subscribe();
+
+    let mut builder = MockHandleBuilder::new(Parent::Insecure);
+    let alias = Name::from_ascii("_25._tcp.mx.").unwrap();
+    let target = Name::from_ascii("tlsa.").unwrap();
+    let mut authorities = sign([unsigned_soa(&Name::root())], &builder.root);
+    authorities.extend(sign(
+        [Record::from_rdata(
+            target.clone(),
+            TTL,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                Name::from_ascii("tlsa0.").unwrap(),
+                [RecordType::A, RecordType::RRSIG, RecordType::NSEC],
+            ))),
+        )],
+        &builder.root,
+    ));
+    builder.respond(
+        &alias,
+        RecordType::TLSA,
+        sign(
+            [Record::from_rdata(
+                alias.clone(),
+                TTL,
+                RData::CNAME(CNAME(target)),
+            )],
+            &builder.root,
+        ),
+        authorities,
+    );
+    let (handle, _) = builder.build();
+
+    let response = handle
+        .lookup(
+            Query::new(alias, RecordType::TLSA),
+            DnsRequestOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        response
+            .answers
+            .iter()
+            .all(|record| record.proof == Proof::Secure)
+    );
+}
+
 async fn lookup_child_a(handle: &DnssecDnsHandle<MockHandle>) -> Result<DnsResponse, NetError> {
     let name = Name::from_ascii("www.child.example.com.").unwrap();
     handle

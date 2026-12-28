@@ -345,9 +345,19 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
             }
         }
 
-        // Find the effective QNAME by following CNAME records.
+        // Find the effective QNAME by following CNAME records. The chain ends at the first name
+        // that owns the queried type, so a CNAME query is answered at its own owner name.
+        let answers_queried_type = |name: &LowerName| {
+            answers
+                .get(&RrKey::new(name.clone(), query.query_type))
+                .is_some_and(|rrset| !rrset.records.is_empty())
+        };
         let mut effective_qname = LowerName::from(&query.name);
+        let mut queried_type_answered = answers_queried_type(&effective_qname);
         for _ in 0..answers.len() {
+            if queried_type_answered {
+                break;
+            }
             let Some(cname_rrset) =
                 answers.get(&RrKey::new(effective_qname.clone(), RecordType::CNAME))
             else {
@@ -360,10 +370,16 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
                 break;
             };
             effective_qname = LowerName::from(&cname.0);
+            queried_type_answered = answers_queried_type(&effective_qname);
         }
-        if answers.contains_key(&RrKey::new(effective_qname.clone(), RecordType::CNAME)) {
+        if !queried_type_answered
+            && answers.contains_key(&RrKey::new(effective_qname.clone(), RecordType::CNAME))
+        {
             return Err(NetError::from("CNAME loop detected"));
         }
+
+        // A negative response is about the name the CNAME chain ends at, not the queried name.
+        let effective_query = Query::new(Name::from(&effective_qname), query.query_type);
 
         if metadata.response_code == ResponseCode::NXDomain {
             let nxdomain_nsec_result = verify_nxdomain_nsec(&effective_qname, &nsec_records);
@@ -383,12 +399,10 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
             };
         }
 
-        // Return Ok if this is a valid positive response.
-        if message
-            .answers
-            .iter()
-            .any(|record| query.matches_record(record))
-        {
+        // Return Ok if this is a valid positive response. A CNAME asserts nothing about its
+        // target, so a response that stops at an alias is a negative response for the name the
+        // chain ends at and still needs a denial proof for that name.
+        if queried_type_answered {
             return Ok(message);
         }
 
@@ -427,13 +441,13 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
         // 10.5.2
         let nsec_proof = match (!nsec3s.is_empty(), !nsecs.is_empty()) {
             (true, false) => verify_nsec3(
-                &query,
+                &effective_query,
                 find_soa_name(&message),
                 message.response_code,
                 &nsec3s,
             ),
             (false, true) => verify_nsec(
-                &query,
+                &effective_query,
                 find_soa_name(&message),
                 message.response_code,
                 &nsecs,
@@ -453,9 +467,9 @@ impl<H: DnsHandle> DnssecDnsHandle<H> {
                 // * For other query types, if the queried name is provably Insecure
                 if let Err(err) = self
                     .find_ds_records(
-                        match query.query_type {
-                            RecordType::DS => query.name.base_name(),
-                            _ => query.name.clone(),
+                        match effective_query.query_type {
+                            RecordType::DS => effective_query.name.base_name(),
+                            _ => effective_query.name.clone(),
                         },
                         options,
                     )
